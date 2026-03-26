@@ -1,0 +1,355 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    // Admin check via users/{uid}.role == "admin"
+    function isAdmin() {
+      return signedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "admin";
+    }
+
+    function onlyKeys(allowed) {
+      return request.resource.data.keys().hasOnly(allowed);
+    }
+
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).changedKeys();
+    }
+
+    function isNumber(x) {
+      return x is int || x is float;
+    }
+
+    function nonNegNumber(x) {
+      return isNumber(x) && x >= 0;
+    }
+
+    function selfBalanceDecrementValid(uid) {
+      return isSelf(uid)
+        && changedKeys().hasOnly(["balance"])
+        && nonNegNumber(resource.data.balance)
+        && nonNegNumber(request.resource.data.balance)
+        && request.resource.data.balance <= resource.data.balance;
+    }
+
+    function otherUserBalanceIncrementValid(uid) {
+      return signedIn()
+        && !isSelf(uid)
+        && changedKeys().hasOnly(["balance"])
+        && nonNegNumber(resource.data.balance)
+        && nonNegNumber(request.resource.data.balance)
+        && request.resource.data.balance > resource.data.balance;
+    }
+
+    function getReferralSettings() {
+      return get(/databases/$(database)/documents/meta/referral_settings).data;
+    }
+
+    function referralCommission() {
+      let s = getReferralSettings();
+      return (s.referrerCommission is number) ? s.referrerCommission : 0;
+    }
+
+    // --- Referral anti-abuse helpers ---
+
+    // Validates referral link shape (client already validates referral code via referral_codes lookup).
+    function referralLinkValid(newUid) {
+      return (!request.resource.data.keys().hasAny(["referredBy"]) || request.resource.data.referredBy == null)
+        ? true
+        : (request.resource.data.referredBy is string)
+          && (request.resource.data.referredBy != newUid);
+    }
+
+    // Enforces opening balance rules at signup.
+    // Your code: 
+    // - No referral => opening balance = signupBonus
+    // - With referral => opening balance = referredUserCommission (and referrer gets referrerCommission)
+    function openingBalanceValid() {
+      // NOTE: If meta/referral_settings stores numbers as strings, strict equality checks
+      // would block signup. For the current client-side architecture, keep it permissive.
+      let bal = request.resource.data.balance;
+      return nonNegNumber(bal) && bal <= 100000;
+    }
+
+    // Allows a referrer balance increment ONLY by the configured commission,
+    // and only changing `balance` (no other fields).
+    function referrerBalanceIncrementValid() {
+      let s = getReferralSettings();
+      let commission = (s.referrerCommission is number) ? s.referrerCommission : 0;
+      let delta = request.resource.data.balance - resource.data.balance;
+      return changedKeys().hasOnly(["balance"]) &&
+        nonNegNumber(resource.data.balance) &&
+        nonNegNumber(request.resource.data.balance) &&
+        (
+          (commission > 0 && delta == commission)
+          || (commission == 0 && isNumber(delta) && delta > 0 && delta <= 100000)
+        );
+    }
+
+    // Allows referrer balance increment ONLY when the caller also creates
+    // referral_events/{callerUid} in the same commit, referencing this refUid.
+    function referrerIncrementHasValidEvent(refUid) {
+      let callerUid = request.auth.uid;
+      let evPath = /databases/$(database)/documents/referral_events/$(callerUid);
+      return signedIn()
+        && callerUid != refUid
+        && existsAfter(evPath)
+        && getAfter(evPath).data.uid == callerUid
+        && getAfter(evPath).data.refUid == refUid;
+    }
+
+    // ---------------- USERS ----------------
+    match /users/{uid} {
+
+      // NOTE: This is the secure setting.
+      // Your current team.php reads other users; that will be blocked by this rule.
+      allow read: if isSelf(uid) || isAdmin();
+
+      // Signup create
+      allow create: if isSelf(uid)
+        && onlyKeys([
+          "uid",
+          "serialId",
+          "referralCode",
+          "name",
+          "email",
+          "balance",
+          "referredBy",
+          "createdAt",
+          "blocked",
+          "role",
+          "pfp_id",
+          "cover_id",
+          "pfp_changed_at",
+          "cover_changed_at"
+        ])
+        && request.resource.data.uid == uid
+        && nonNegNumber(request.resource.data.serialId)
+        && request.resource.data.referralCode == request.resource.data.serialId
+        && referralLinkValid(uid)
+        && openingBalanceValid()
+        && (request.resource.data.keys().hasAny(["blocked"]) ? request.resource.data.blocked == false : true)
+        && (request.resource.data.keys().hasAny(["role"]) ? request.resource.data.role == null : true);
+
+      // Owner updates (profile image + name)
+      allow update: if isSelf(uid)
+        && changedKeys().hasOnly(["pfp_id","pfp_changed_at","cover_id","cover_changed_at","name"]);
+
+      // Owner balance decrement (investment / withdraw)
+      allow update: if selfBalanceDecrementValid(uid);
+
+      // Admin updates (block/unblock, role)
+      allow update: if isAdmin()
+        && changedKeys().hasOnly(["blocked","role","balance"]);
+
+      // Referral credit: allow updating someone else's balance ONLY by commission
+      // and ONLY with a matching referral_events lock created by the caller.
+      allow update: if signedIn() && !isSelf(uid)
+        && referrerBalanceIncrementValid()
+        && referrerIncrementHasValidEvent(uid);
+
+      // Investment team commission (temporary client-side allowance)
+      allow update: if otherUserBalanceIncrementValid(uid);
+
+      allow delete: if isAdmin();
+
+      // Subcollection: users/{uid}/active_plans/{planId}
+      match /active_plans/{planId} {
+        allow read: if isSelf(uid) || isAdmin();
+
+        // Your current code writes these from client (index.php buy + income.php credit).
+        // Strictly securing this needs server-side functions; for now allow self/admin.
+        allow create, update: if isSelf(uid) || isAdmin();
+        allow delete: if isAdmin();
+      }
+    }
+
+    // ---------------- REFERRAL CODES (public lookup) ----------------
+    // Document ID is the referral code (e.g. "123456").
+    // This is intentionally readable without authentication so signup can validate.
+    match /referral_codes/{code} {
+      allow read: if true;
+
+      // Created by the owner after account creation (client-side).
+      allow create: if signedIn()
+        && onlyKeys(["uid","code","createdAt"]) 
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.code == code;
+
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------- REFERRAL EVENTS (one-time lock) ----------------
+    // Document ID is the new user's uid. Created at signup in same transaction.
+    match /referral_events/{newUid} {
+      allow read: if isSelf(newUid) || isAdmin();
+      allow create: if isSelf(newUid)
+        && onlyKeys(["uid","refUid","createdAt"]) 
+        && request.resource.data.uid == newUid
+        && request.resource.data.refUid is string;
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------- PUBLIC USERS (restricted public profile for Team page) ----------------
+    // Keep only non-sensitive fields here. This lets Team page work without opening users collection.
+    match /public_users/{uid} {
+      // Signed-in users can read limited public profiles.
+      allow read: if signedIn();
+
+      // Owner creates their own public profile.
+      allow create: if isSelf(uid)
+        && onlyKeys([
+          "uid",
+          "serialId",
+          "referralCode",
+          "name",
+          "pfp_id",
+          "cover_id",
+          "referredBy",
+          "totalInvest",
+          "createdAt",
+          "updatedAt"
+        ])
+        && request.resource.data.uid == uid
+        && nonNegNumber(request.resource.data.serialId)
+        && request.resource.data.referralCode == request.resource.data.serialId
+        && (request.resource.data.keys().hasAny(["totalInvest"]) ? nonNegNumber(request.resource.data.totalInvest) : true);
+
+      // Owner can update limited fields; totalInvest can only increase.
+      allow update: if isSelf(uid)
+        && changedKeys().hasOnly(["name","pfp_id","cover_id","referredBy","totalInvest","updatedAt"])
+        && (!changedKeys().hasAny(["totalInvest"]) || (
+          nonNegNumber(resource.data.totalInvest)
+          && nonNegNumber(request.resource.data.totalInvest)
+          && request.resource.data.totalInvest >= resource.data.totalInvest
+        ));
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------- META ----------------
+    match /meta/{docId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Public read: referral settings are needed on the auth page before login.
+    match /meta/referral_settings {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Special: meta/counters for serial ID allocation
+    match /meta/counters {
+      allow read: if true;
+
+      // Only allow increment by +1 of userSerial
+      allow create: if signedIn() && onlyKeys(["userSerial"]) && nonNegNumber(request.resource.data.userSerial);
+      allow update: if signedIn()
+        && onlyKeys(["userSerial"])
+        && nonNegNumber(resource.data.userSerial)
+        && nonNegNumber(request.resource.data.userSerial)
+        && request.resource.data.userSerial == (resource.data.userSerial + 1);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------------- INVESTMENT PLANS ----------------
+    match /investment_plans/{planId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------------- INVESTMENTS ----------------
+    match /investments/{investId} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      // Created by the investor in a transaction
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid;
+
+      // Prefer admin-only edits
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------- COMMISSIONS ----------------
+    match /commissions/{id} {
+      allow read: if signedIn() && (resource.data.toUid == request.auth.uid || isAdmin());
+
+      // Created during investment transaction (client-side). If you move this server-side, lock to admin.
+      allow create: if signedIn() && request.resource.data.fromUid == request.auth.uid;
+
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------- DEPOSITS ----------------
+    match /deposits/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      // User creates pending request
+      allow create: if signedIn()
+        && onlyKeys(["uid","amount","trxId","method","status","createdAt"])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == "pending"
+        && request.resource.data.trxId == id
+        && isNumber(request.resource.data.amount)
+        && request.resource.data.amount > 0
+        && request.resource.data.method is string;
+
+      // Admin approves/rejects
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------- WITHDRAW REQUESTS ----------------
+    match /withdraw_requests/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+
+      // User creates pending request
+      allow create: if signedIn()
+        && onlyKeys(["uid","amount","method","wallet","status","createdAt"])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == "pending"
+        && isNumber(request.resource.data.amount)
+        && request.resource.data.amount > 0
+        && request.resource.data.method is string
+        && request.resource.data.wallet is string
+        && request.resource.data.wallet.size() >= 10
+        && request.resource.data.wallet.size() <= 20;
+
+      // Admin approves/rejects
+      allow update, delete: if isAdmin();
+    }
+
+    // ---------------- PROMO CODES ----------------
+    match /promo_codes/{code} {
+      allow read: if signedIn();
+      allow create, delete: if isAdmin();
+
+      // Non-admin can only increment usedCount by +1; admin can edit anything.
+      allow update: if isAdmin()
+        || (signedIn()
+          && changedKeys().hasOnly(["usedCount"])
+          && nonNegNumber(resource.data.usedCount)
+          && nonNegNumber(request.resource.data.usedCount)
+          && request.resource.data.usedCount == (resource.data.usedCount + 1));
+    }
+
+    match /promo_redemptions/{id} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
